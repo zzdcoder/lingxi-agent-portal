@@ -1,0 +1,1197 @@
+import { useState, useCallback, useEffect, useRef } from 'react';
+import type {
+  AnswerBranch,
+  ApprovalData,
+  ApprovalDecision,
+  ClarificationData,
+  KnowledgeSource,
+  Message,
+  Conversation,
+} from '../types';
+import type { ApprovalDecisionResult } from '../components/ApprovalCard';
+import { generateId } from '../utils/id';
+import { welcomeMessage } from '../utils/mockData';
+import {
+  createConversation as createBackendConversation,
+  deleteConversation as deleteBackendConversation,
+  getTaskStatus,
+  listConversations,
+  listMessages,
+  listApprovals,
+  listClarifies,
+  mapBackendAttachment,
+  streamChat,
+  uploadAttachment,
+  TASK_TERMINAL_STATUSES,
+} from '../services/llm';
+import type {
+  BackendApproval,
+  BackendClarification,
+  BackendConversation,
+  BackendMessage,
+} from '../services/llm';
+
+const DEFAULT_MODEL = 'qwen-turbo';
+
+/**
+ * 审批决策后的轮询参数（§20 F3.2）
+ *
+ * 审批恢复是**后台任务**，结果经原 SSE 连接推送；若用户审批后离开了会话
+ * （或 SSE 早已断连），推送无处可去，前端只能主动拉取任务记录。
+ * 因此决策受理后启动轮询兜底，直到任务进入终态或达到上限。
+ */
+const TASK_POLL_INTERVAL_MS = 2000;
+const TASK_POLL_MAX_ATTEMPTS = 90;   // 2s × 90 ≈ 3 分钟
+
+interface RunningStream {
+  abort: () => void;
+  conversation_id: string;
+  assistantId: string;
+}
+
+/** 一个回答分段的最小状态：按 branch 归并同一分支的多次推送 */
+interface SegmentDraft {
+  branch: AnswerBranch | '';
+  content: string;
+}
+
+/**
+ * 待轮询的任务（§20 F3.2）
+ *
+ * 审批决策受理后登记，后台定时拉取任务记录直到终态。
+ * 用 ref 保存而非 state：轮询是副作用，不需要触发重渲染，
+ * 且要能在组件卸载/切换会话时被清理。
+ */
+interface PendingTaskPoll {
+  taskExecutionId: string;
+  conversationId: string;
+  /** 审批卡片所在的 assistant 消息 ID（结果回填到这条消息） */
+  assistantId: string;
+  approvalId: string;
+  attempts: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+export function useChat(enabled: boolean = true) {
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<string>('');
+  const [isLoading, setIsLoading] = useState(false);
+  const [activeModel, setActiveModel] = useState(DEFAULT_MODEL);
+  const abortRef = useRef<RunningStream | null>(null);
+  const hasLoadedRef = useRef(false);
+
+  const loadConversationMessages = useCallback(async (conversationId: string) => {
+    try {
+      const [backendMessages, backendApprovals, backendClarifies] = await Promise.all([
+        listMessages(conversationId),
+        listApprovals(conversationId),
+        listClarifies(conversationId),
+      ]);
+      const messages = withWelcomeMessage(
+        reconcileClarificationMessages(
+          reconcileApprovalMessages(backendMessages.map(mapBackendMessage), backendApprovals),
+          backendClarifies,
+        )
+      );
+
+      setConversations(prev =>
+        prev.map(conversation =>
+          conversation.id === conversationId && !conversation.messages.some(message => message.isStreaming)
+            ? { ...conversation, messages }
+            : conversation
+        )
+      );
+    } catch (err) {
+      setConversations(prev =>
+        prev.map(conversation =>
+          conversation.id === conversationId
+            ? {
+                ...conversation,
+                messages: [
+                  ...conversation.messages,
+                  createErrorMessage(`加载消息失败：${getErrorMessage(err)}`),
+                ],
+              }
+            : conversation
+        )
+      );
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!enabled || hasLoadedRef.current) return;
+    hasLoadedRef.current = true;
+
+    let cancelled = false;
+
+    async function loadInitialConversations() {
+      try {
+        const backendConversations = await listConversations();
+        if (cancelled) return;
+
+        const mapped = backendConversations.map(mapBackendConversation);
+        setConversations(mapped);
+
+        const firstConversation = mapped[0];
+        if (firstConversation) {
+          setActiveConversationId(firstConversation.id);
+          setActiveModel(firstConversation.model || DEFAULT_MODEL);
+          await loadConversationMessages(firstConversation.id);
+        }
+      } catch (err) {
+        if (cancelled) return;
+
+        const localId = generateId();
+        setActiveConversationId(localId);
+        setConversations([
+          {
+            id: localId,
+            title: '后端连接失败',
+            model: DEFAULT_MODEL,
+            messages: [
+              welcomeMessage,
+              createErrorMessage(`无法连接后端：${getErrorMessage(err)}`),
+            ],
+            createdAt: new Date(),
+            updatedAt: new Date(),
+          },
+        ]);
+      }
+    }
+
+    void loadInitialConversations();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [loadConversationMessages, enabled]);
+
+  const activeConversation = conversations.find(c => c.id === activeConversationId) || {
+    id: activeConversationId,
+    title: '新对话',
+    model: activeModel,
+    messages: [welcomeMessage],
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  };
+
+  // ===========================================================================
+  // 审批结果轮询兜底（§20 F3.2）
+  // ===========================================================================
+  //
+  // 为什么必须有：审批恢复是**后台任务**，结果只能经原 SSE 连接推送。
+  // 而用户答复里明确「审批等待期间允许用户离开会话」—— 一旦离开，SSE 就断了，
+  // 后台执行完成后**无处可推**，用户回来看到的就是一个永远「已同意」的卡片，
+  // 既不知道有没有删成功，也拿不到结果。这正是生产现象 3 的前端一侧。
+  //
+  // 因此决策受理后主动轮询任务记录（后端 GET /api/agent/tasks/{id}），
+  // 直到进入终态；拿到 result/task_answer 就作为 task 分支内容回填到消息里。
+
+  const pollsRef = useRef<Map<string, PendingTaskPoll>>(new Map());
+
+  /** 清理某个审批单的轮询（结束时调用） */
+  const clearPoll = useCallback((approvalId: string) => {
+    const poll = pollsRef.current.get(approvalId);
+    if (poll?.timer) clearTimeout(poll.timer);
+    pollsRef.current.delete(approvalId);
+  }, []);
+
+  /** 清理全部轮询（重置/卸载时调用） */
+  const clearAllPolls = useCallback(() => {
+    pollsRef.current.forEach(poll => {
+      if (poll.timer) clearTimeout(poll.timer);
+    });
+    pollsRef.current.clear();
+  }, []);
+
+  /**
+   * 启动审批结果轮询。
+   *
+   * @param taskExecutionId 后端回传的任务执行记录 ID（缺失则不轮询）
+   * @param conversationId 会话 ID
+   * @param assistantId 结果回填目标消息 ID
+   * @param approvalId 审批单 ID（作为轮询键，便于按审批单清理）
+   */
+  const startPollingTask = useCallback((
+    taskExecutionId: string,
+    conversationId: string,
+    assistantId: string,
+    approvalId: string,
+  ) => {
+    if (!taskExecutionId) return;
+    clearPoll(approvalId);
+
+    const poll: PendingTaskPoll = {
+      taskExecutionId,
+      conversationId,
+      assistantId,
+      approvalId,
+      attempts: 0,
+      timer: null,
+    };
+    pollsRef.current.set(approvalId, poll);
+
+    /** 结果回填：把任务产出作为 task 分支续写到该消息 */
+    const applyResult = (text: string) => {
+      setConversations(prev =>
+        prev.map(item =>
+          item.id !== conversationId
+            ? item
+            : {
+                ...item,
+                messages: item.messages.map(message => {
+                  if (message.id !== assistantId) return message;
+                  // 已由 SSE 推送过同样内容 → 不重复追加（SSE 与轮询可能先后到达）
+                  if (message.content.includes(text.trim())) return message;
+                  const segments = appendSegment(message.segments, 'task', text);
+                  return { ...message, segments, content: joinSegments(segments) };
+                }),
+              }
+        )
+      );
+    };
+
+    const tick = async () => {
+      const current = pollsRef.current.get(approvalId);
+      if (!current) return;   // 已被清理
+
+      current.attempts += 1;
+
+      try {
+        const task = await getTaskStatus(current.taskExecutionId);
+        const status = String(task.status ?? '');
+
+        if (TASK_TERMINAL_STATUSES.includes(status as typeof TASK_TERMINAL_STATUSES[number])) {
+          const text = (task.result || task.task_answer || '').trim();
+          if (text) {
+            applyResult(text);
+          } else if (status === 'failed' && task.error) {
+            applyResult(`任务执行失败：${task.error}`);
+          }
+          // 收尾：结束执行中态，释放轮询
+          setConversations(prev =>
+            prev.map(item =>
+              item.id !== conversationId
+                ? item
+                : {
+                    ...item,
+                    messages: item.messages.map(message =>
+                      message.id === assistantId
+                        ? { ...message, approvalExecuting: false }
+                        : message
+                    ),
+                  }
+            )
+          );
+          clearPoll(approvalId);
+          return;
+        }
+      } catch {
+        // 轮询失败（网络抖动 / 后端重启）不终止：继续重试到上限。
+        // 静默处理是刻意的 —— 用户不需要看到轮询重试的噪音。
+      }
+
+      if (current.attempts >= TASK_POLL_MAX_ATTEMPTS) {
+        setConversations(prev =>
+          prev.map(item =>
+            item.id !== conversationId
+              ? item
+              : {
+                  ...item,
+                  messages: item.messages.map(message =>
+                    message.id === assistantId
+                      ? { ...message, approvalExecuting: false }
+                      : message
+                  ),
+                }
+          )
+        );
+        clearPoll(approvalId);
+        return;
+      }
+
+      current.timer = setTimeout(() => { void tick(); }, TASK_POLL_INTERVAL_MS);
+    };
+
+    poll.timer = setTimeout(() => { void tick(); }, TASK_POLL_INTERVAL_MS);
+  }, [clearPoll]);
+
+  // 组件卸载 / 会话重置时清理所有轮询定时器，避免内存泄漏与卸载后 setState
+  useEffect(() => clearAllPolls, [clearAllPolls]);
+
+  const sendMessage = useCallback(async (content: string, files: File[] = []) => {
+    const trimmedContent = content.trim();
+    if (!trimmedContent || isLoading) return;
+
+    setIsLoading(true);
+
+    let conversationId = activeConversationId;
+
+    try {
+      let conversation = conversations.find(item => item.id === conversationId);
+
+      if (!conversation) {
+        const backendConversation = await createBackendConversation(buildTitle(trimmedContent), activeModel);
+        conversation = mapBackendConversation(backendConversation);
+        conversationId = conversation.id;
+        setActiveConversationId(conversationId);
+        setConversations(prev => [conversation!, ...prev]);
+      }
+
+      let historyMessages = conversation.messages;
+      if (historyMessages.length <= 1) {
+        try {
+          const backendMessages = await listMessages(conversationId);
+          historyMessages = withWelcomeMessage(backendMessages.map(mapBackendMessage));
+          setConversations(prev =>
+            prev.map(item =>
+              item.id === conversationId && !item.messages.some(message => message.isStreaming)
+                ? { ...item, messages: historyMessages }
+                : item
+            )
+          );
+        } catch {
+          historyMessages = conversation.messages;
+        }
+      }
+
+      const uploadedAttachments = await Promise.all(files.map(file => uploadAttachment(conversationId || undefined, file)));
+      const userMessage: Message = {
+        id: generateId(),
+        role: 'user',
+        content: trimmedContent,
+        attachments: uploadedAttachments,
+        timestamp: new Date(),
+      };
+      const assistantId = generateId();
+      const assistantMessage: Message = {
+        id: assistantId,
+        role: 'assistant',
+        content: '',
+        timestamp: new Date(),
+        isStreaming: true,
+        isThinking: true,
+        thinkingContent: '',
+        // §21.2：工具进度列表，初始为空（仅任务分支会有内容）
+        toolProgress: [],
+        // §21.3：默认展开思考面板，用户可手动折叠（折叠态在 onToggleThinking 里持久化）
+        thinkingCollapsed: false,
+      };
+
+      setConversations(prev =>
+        prev.map(item =>
+          item.id === conversationId
+            ? {
+                ...item,
+                title: item.messages.length <= 1
+                  ? buildTitle(trimmedContent)
+                  : item.title,
+                messages: [...item.messages, userMessage, assistantMessage],
+                updatedAt: new Date(),
+              }
+            : item
+        )
+      );
+
+      const historyApiMessages = historyMessages
+        .filter(isRealMessage)
+        .map(message => ({
+          role: message.role,
+          content: message.content,
+          attachment_ids: message.attachments?.map(attachment => attachment.id),
+        }));
+
+      const apiMessages = [
+        ...historyApiMessages,
+        {
+          role: userMessage.role,
+          content: userMessage.content,
+          attachment_ids: uploadedAttachments.map(attachment => attachment.id),
+        },
+      ];
+
+      const stream = streamChat(apiMessages, activeModel, conversationId, {
+        onThinking: (text) => {
+          // §21.3：思考过程逐帧累积到 thinkingContent。
+          // **不清空**（原实现有 `thinkingContent: undefined` 的写法，那会丢掉前文）；
+          // `thinkingCollapsed` 保持用户当前选择 —— 用户手动折叠后不该被新帧顶开。
+          setConversations(prev =>
+            prev.map(item =>
+              item.id === conversationId
+                ? {
+                    ...item,
+                    messages: item.messages.map(message =>
+                      message.id === assistantId
+                        ? { ...message, thinkingContent: (message.thinkingContent || '') + text, isThinking: true }
+                        : message
+                    ),
+                  }
+                : item
+            )
+          );
+        },
+        onTool: (tool, status, extra) => {
+          // §21.2：工具调用进度（任务分支专用）。
+          // 按**列表追加**而非覆盖：同一工具被调用多次时用户需要看到「查了 3 次」，
+          // 覆盖只剩最后一条，反而丢失进度信息。
+          setConversations(prev =>
+            prev.map(item =>
+              item.id === conversationId
+                ? {
+                    ...item,
+                    messages: item.messages.map(message =>
+                      message.id === assistantId
+                        ? {
+                            ...message,
+                            toolProgress: [
+                              ...(message.toolProgress || []),
+                              { tool, status, ok: extra.ok, timestamp: new Date() },
+                            ],
+                          }
+                        : message
+                    ),
+                  }
+                : item
+            )
+          );
+        },
+        onSources: (incoming) => {
+          // §34 P3：引用来源挂在**同一条** assistant 消息上。
+          // 后端在正文之前推一次整体列表，这里做并集去重而不是直接覆盖：
+          // 多意图串行（§27）时知识分支可能被执行两次（重试 / finalize 补跑），
+          // 覆盖会丢掉第一次已经展示出来的来源。
+          setConversations(prev =>
+            prev.map(item =>
+              item.id === conversationId
+                ? {
+                    ...item,
+                    messages: item.messages.map(message => {
+                      if (message.id !== assistantId) return message;
+                      const merged: KnowledgeSource[] = [...(message.sources || [])];
+                      // 按**文档**去重（与后端 build_sources 口径一致）：
+                      // 同一篇文档命中多段时只保留一条，否则引用列表会出现同名重复项。
+                      const keyOf = (source: KnowledgeSource) =>
+                        source.doc_id || source.file_id || source.name || String(source.index);
+                      const seen = new Set(merged.map(keyOf));
+                      for (const source of incoming) {
+                        const key = keyOf(source);
+                        if (seen.has(key)) continue;
+                        seen.add(key);
+                        merged.push({ ...source, index: merged.length + 1 });
+                      }
+                      return { ...message, sources: merged };
+                    }),
+                  }
+                : item
+            )
+          );
+        },
+        onStatus: (status, payload) => {
+          if (status === 'approval_required') {
+            // 写操作进入人工审批：将审批卡片数据挂载到当前 assistant 消息
+            const approvalId = String(payload.approval_id ?? '');
+            const approvalPayload = (payload.approval ?? {}) as Record<string, unknown>;
+            const card: ApprovalData = {
+              id: approvalId,
+              approval_type: String(approvalPayload.approval_type ?? 'update'),
+              target_table: String(approvalPayload.target_table ?? ''),
+              tool_params: (approvalPayload.tool_params ?? {}) as Record<string, unknown>,
+              actions: (approvalPayload.actions as Array<Record<string, unknown>> | undefined)?.map(action => ({
+                approval_type: String(action.approval_type ?? 'update'),
+                target_table: String(action.target_table ?? ''),
+                tool_params: (action.tool_params ?? {}) as Record<string, unknown>,
+              })),
+              requester_id: approvalPayload.requester_id as string | undefined,
+              created_at: approvalPayload.created_at as string | undefined,
+              status: (approvalPayload.status as ApprovalData['status']) ?? 'pending',
+            };
+            setConversations(prev =>
+              prev.map(item =>
+                item.id === conversationId
+                  ? {
+                      ...item,
+                      messages: item.messages.map(message =>
+                        message.id === assistantId
+                          ? {
+                              ...message,
+                              approval: card,
+                              // §20 F2.3（缺陷 2 修复）：**不要把内容清空**。
+                              //
+                              // 原实现写了 `thinkingContent: undefined`；更关键的是
+                              // MessageBubble 里 `{!hasApproval && (...)}` 让整个气泡
+                              // 在挂上审批卡片后**整段不渲染**。于是用户看到：
+                              // 先有一条正常回答 → 审批卡片出现 → 回答突然消失。
+                              // 刷新页面重新拉历史（卡片走 reconcile 独立消息）才恢复。
+                              //
+                              // 语义上「模型先给了回答」与「随后触发审批」是**两件独立的
+                              // 事**，必须能同时展示。这里只标记「已进入审批等待」，
+                              // 内容保留给 UI 分段渲染。
+                              approvalPending: false,
+                              approvalExecuting: false,
+                              // 审批中断后本轮推送结束：不再显示流式光标与思考态
+                              isThinking: false,
+                              isStreaming: false,
+                            }
+                          : message
+                      ),
+                    }
+                  : item
+              )
+            );
+            return;
+          }
+          if (status === 'approval_decided') {
+            // 审批决策回显：翻转卡片状态（含审批人），并标记「后台执行中」。
+            // 执行结果可能走 SSE 推送，也可能需要轮询兜底（§20 F3.2）。
+            // 注意：这里收到的是**本连接自己**提交的决策回显；若用户离开会话
+            // 后由别处提交，则由 ApprovalCard 的 onDecided 路径启动轮询。
+            const decision = payload.decision === 'approved' ? 'approved' : 'rejected';
+            setConversations(prev =>
+              prev.map(item =>
+                item.id === conversationId
+                  ? {
+                      ...item,
+                      messages: item.messages.map(message =>
+                        message.id === assistantId
+                          ? {
+                              ...message,
+                              approval: message.approval
+                                ? { ...message.approval, status: decision, approved_by: payload.approved_by as string | undefined }
+                                : message.approval,
+                              approvalPending: false,
+                              approvalExecuting: decision === 'approved',
+                            }
+                          : message
+                      ),
+                    }
+                  : item
+              )
+            );
+            return;
+          }
+          if (status === 'approval_completed') {
+            // 审批执行结束（§20 F3.2）：结束「执行中」态。
+            // 结论文案随后由 content 事件（branch=task）送达，这里不塞内容，
+            // 避免与推送正文重复。
+            const decision = payload.decision;
+            setConversations(prev =>
+              prev.map(item =>
+                item.id === conversationId
+                  ? {
+                      ...item,
+                      messages: item.messages.map(message =>
+                        message.id === assistantId
+                          ? {
+                              ...message,
+                              approvalExecuting: false,
+                              approval: message.approval
+                                ? {
+                                    ...message.approval,
+                                    status:
+                                      decision === 'approved'
+                                        ? 'approved'
+                                        : decision === 'canceled'
+                                          ? 'canceled'
+                                          : 'rejected',
+                                  }
+                                : message.approval,
+                            }
+                          : message
+                      ),
+                    }
+                  : item
+              )
+            );
+            return;
+          }
+          if (status === 'clarification_required') {
+            // LLM 信息不足追问：挂载追问卡片到当前 assistant 消息（支持多问题）
+            const clarifyPayload = (payload.clarification ?? {}) as Record<string, unknown>;
+            const rawQuestions = (clarifyPayload.questions as unknown[] | undefined)?.map(String);
+            const questions =
+              rawQuestions && rawQuestions.length
+                ? rawQuestions
+                : [String(clarifyPayload.question ?? payload.question ?? '')];
+            const card: ClarificationData = {
+              id: String(payload.clarify_id ?? clarifyPayload.id ?? ''),
+              question: questions[0],
+              questions,
+              status: (clarifyPayload.status as ClarificationData['status']) ?? 'pending',
+              requester_id: clarifyPayload.requester_id as string | undefined,
+              created_at: clarifyPayload.created_at as string | undefined,
+              answer: clarifyPayload.answer as string | null | undefined,
+              answers: (clarifyPayload.answers as unknown[] | undefined)?.map(String) ?? null,
+              canceled: Boolean(clarifyPayload.canceled),
+              answered_by: clarifyPayload.answered_by as string | null | undefined,
+              answered_at: clarifyPayload.answered_at as string | null | undefined,
+            };
+            setConversations(prev =>
+              prev.map(item =>
+                item.id === conversationId
+                  ? {
+                      ...item,
+                      messages: item.messages.map(message =>
+                        message.id === assistantId
+                          ? {
+                              ...message,
+                              clarification: card,
+                              // 同审批分支：保留已有内容，不要清空 thinkingContent。
+                              // 追问卡与正文可以并存（模型可能先说明再追问）。
+                              clarificationPending: false,
+                              isThinking: false,
+                              isStreaming: false,
+                            }
+                          : message
+                      ),
+                    }
+                  : item
+              )
+            );
+            return;
+          }
+          if (status === 'clarification_answered') {
+              // 追问回答受理回显：翻转卡片为 answered（回填答案列表与回答人）
+              const clarifyId = String(payload.clarify_id ?? '');
+              const rawAnswers = (payload.answers as unknown[] | undefined)?.map(String);
+              const answers =
+                rawAnswers && rawAnswers.length
+                  ? rawAnswers
+                  : payload.answer
+                    ? [String(payload.answer)]
+                    : undefined;
+              setConversations(prev =>
+                prev.map(item =>
+                  item.id === conversationId
+                    ? {
+                        ...item,
+                        messages: item.messages.map(message =>
+                          message.id === assistantId && message.clarification?.id === clarifyId
+                            ? {
+                                ...message,
+                                clarification: {
+                                  ...message.clarification,
+                                  status: 'answered',
+                                  answers: answers ?? message.clarification.answers,
+                                  answer: payload.answer
+                                    ? String(payload.answer)
+                                    : message.clarification.answer,
+                                  answered_by: payload.answered_by as string | undefined,
+                                },
+                                clarificationPending: false,
+                              }
+                            : message
+                        ),
+                      }
+                    : item
+                )
+              );
+              return;
+            }
+          if (status === 'clarification_canceled') {
+            // 追问取消回显：翻转卡片为 canceled（任务随后终止，LLM 给出处理建议）
+            const clarifyId = String(payload.clarify_id ?? '');
+            setConversations(prev =>
+              prev.map(item =>
+                item.id === conversationId
+                  ? {
+                      ...item,
+                      messages: item.messages.map(message =>
+                        message.id === assistantId && message.clarification?.id === clarifyId
+                          ? {
+                              ...message,
+                              clarification: {
+                                ...message.clarification,
+                                status: 'canceled',
+                                canceled: true,
+                                answered_by: payload.canceled_by as string | undefined,
+                              },
+                              clarificationPending: false,
+                            }
+                          : message
+                      ),
+                    }
+                  : item
+              )
+            );
+            return;
+          }
+        },
+        onContent: (text, branch) => {
+          // §20 F2.2：按 branch 分段累积。
+          //
+          // 双意图并行场景下后端会依次推 knowledge / task / final 三段内容。
+          // 原实现把所有片段拼进同一个 content 字符串，两段文字粘连在一起，
+          // 用户无法分辨哪句是知识库结论、哪句是任务结果。
+          // 改为维护 segments 数组：同一 branch 的多次推送归并到同一段
+          // （LLM 流式输出会多次 push 同一分支），不同 branch 各占一段。
+          //
+          // content 仍保持「全部分段按顺序拼接」—— 它是发送给后端的
+          // 历史消息载体，必须和界面看到的文字一致，否则多轮对话会丢上下文。
+          setConversations(prev =>
+            prev.map(item =>
+              item.id === conversationId
+                ? {
+                    ...item,
+                    messages: item.messages.map(message => {
+                      if (message.id !== assistantId) return message;
+                      const segments = appendSegment(message.segments, branch, text);
+                      return {
+                        ...message,
+                        segments,
+                        content: joinSegments(segments),
+                        isThinking: false,
+                        isStreaming: true,
+                      };
+                    }),
+                  }
+                : item
+            )
+          );
+        },
+        onDone: () => {
+          setConversations(prev =>
+            prev.map(item =>
+              item.id === conversationId
+                ? {
+                    ...item,
+                    messages: item.messages.map(message =>
+                      message.id === assistantId
+                        ? { ...message, isStreaming: false, isThinking: false }
+                        : message
+                    ),
+                    updatedAt: new Date(),
+                  }
+                : item
+            )
+          );
+          setIsLoading(false);
+          abortRef.current = null;
+        },
+        onError: (err) => {
+          setConversations(prev =>
+            prev.map(item =>
+              item.id === conversationId
+                ? {
+                    ...item,
+                    messages: item.messages.map(message =>
+                      message.id === assistantId
+                        ? {
+                            ...message,
+                            content: `请求出错：${err.message}`,
+                            isStreaming: false,
+                            isThinking: false,
+                          }
+                        : message
+                    ),
+                  }
+                : item
+            )
+          );
+          setIsLoading(false);
+          abortRef.current = null;
+        },
+      });
+      abortRef.current = { ...stream, conversation_id: conversationId, assistantId };
+    } catch (err) {
+      const errorMessage = createErrorMessage(`发送失败：${getErrorMessage(err)}`);
+      setConversations(prev =>
+        prev.map(item =>
+          item.id === conversationId
+            ? { ...item, messages: [...item.messages, errorMessage], updatedAt: new Date() }
+            : item
+        )
+      );
+      setIsLoading(false);
+      abortRef.current = null;
+    }
+  }, [activeConversationId, activeModel, conversations, isLoading]);
+
+  const stopGenerating = useCallback(() => {
+    const runningStream = abortRef.current;
+    runningStream?.abort();
+    abortRef.current = null;
+    setIsLoading(false);
+
+    const targetConversationId = runningStream?.conversation_id || activeConversationId;
+    const targetAssistantId = runningStream?.assistantId;
+
+    setConversations(prev =>
+      prev.map(conversation =>
+        conversation.id === targetConversationId
+          ? {
+              ...conversation,
+              messages: conversation.messages.map(message =>
+                targetAssistantId && message.id !== targetAssistantId
+                  ? message
+                  : message.isStreaming
+                    ? { ...message, isStreaming: false, isThinking: false }
+                    : message
+              ),
+            }
+          : conversation
+      )
+    );
+  }, [activeConversationId]);
+
+  /**
+   * 切换某条消息的思考面板折叠态（§21.3）
+   *
+   * 由 MessageBubble 透传给 ThinkingIndicator。折叠态存在消息对象上而不是
+   * 组件内部 state，是为了让「用户翻看历史时折叠某条」在消息列表重渲染后
+   * 依然保持（MessageBubble 是纯展示组件，内部 state 会随列表刷新丢失）。
+   */
+  const toggleThinking = useCallback((conversationId: string, messageId: string, collapsed: boolean) => {
+    setConversations(prev =>
+      prev.map(conversation =>
+        conversation.id === conversationId
+          ? {
+              ...conversation,
+              messages: conversation.messages.map(message =>
+                message.id === messageId
+                  ? { ...message, thinkingCollapsed: collapsed }
+                  : message
+              ),
+            }
+          : conversation
+      )
+    );
+  }, []);
+
+  const createNewChat = useCallback(async () => {
+    try {
+      const backendConversation = await createBackendConversation('新对话', activeModel);
+      const conversation = mapBackendConversation(backendConversation);
+      setActiveConversationId(conversation.id);
+      setConversations(prev => [conversation, ...prev.filter(item => item.id !== conversation.id)]);
+    } catch (err) {
+      const errorMessage = createErrorMessage(`创建对话失败：${getErrorMessage(err)}`);
+      setConversations(prev =>
+        prev.map(conversation =>
+          conversation.id === activeConversationId
+            ? { ...conversation, messages: [...conversation.messages, errorMessage] }
+            : conversation
+        )
+      );
+    }
+  }, [activeConversationId, activeModel]);
+
+  const switchConversation = useCallback((id: string) => {
+    const conversation = conversations.find(item => item.id === id);
+    setActiveConversationId(id);
+    if (conversation?.model) {
+      setActiveModel(conversation.model);
+    }
+    void loadConversationMessages(id);
+  }, [conversations, loadConversationMessages]);
+
+  const deleteConversation = useCallback(async (id: string) => {
+    try {
+      await deleteBackendConversation(id);
+      const remaining = conversations.filter(conversation => conversation.id !== id);
+      setConversations(remaining);
+
+      if (activeConversationId === id) {
+        const nextConversation = remaining[0];
+        setActiveConversationId(nextConversation?.id || '');
+        if (nextConversation) {
+          setActiveModel(nextConversation.model || DEFAULT_MODEL);
+          void loadConversationMessages(nextConversation.id);
+        }
+      }
+    } catch (err) {
+      const errorMessage = createErrorMessage(`删除对话失败：${getErrorMessage(err)}`);
+      setConversations(prev =>
+        prev.map(conversation =>
+          conversation.id === activeConversationId
+            ? { ...conversation, messages: [...conversation.messages, errorMessage] }
+            : conversation
+        )
+      );
+    }
+  }, [activeConversationId, conversations, loadConversationMessages]);
+
+  const reset = useCallback(() => {
+    clearAllPolls();
+    setConversations([]);
+    setActiveConversationId('');
+    setIsLoading(false);
+    setActiveModel(DEFAULT_MODEL);
+    abortRef.current = null;
+    hasLoadedRef.current = false;
+  }, [clearAllPolls]);
+
+  /**
+   * 审批决策提交成功后的处理（§20 F3.2）
+   *
+   * 1. 立即把卡片翻到「执行中」，让用户有反馈（决策已受理）；
+   * 2. 用后端回传的 task_execution_id 启动轮询 —— 无论 SSE 是否还活着，
+   *    结果最终都会回到界面上。用户离开会话再回来也能拿到。
+   *
+   * 为什么不能只依赖 SSE：审批等待期允许用户离开会话，SSE 断开后后台
+   * 执行完成无处可推。轮询是**唯一保证用户能看到结果**的通道。
+   */
+  const handleApprovalDecided = useCallback((
+    messageId: string,
+    approvalId: string,
+    decision: ApprovalDecision,
+    result?: ApprovalDecisionResult,
+  ) => {
+    const taskExecutionId = result?.task_execution_id ?? '';
+    const targetConversationId = result?.conversation_id || activeConversationId;
+
+    setConversations(prev =>
+      prev.map(item =>
+        item.id !== targetConversationId
+          ? item
+          : {
+              ...item,
+              messages: item.messages.map(message =>
+                message.id !== messageId
+                  ? message
+                  : {
+                      ...message,
+                      approval: message.approval
+                        ? { ...message.approval, status: decision }
+                        : message.approval,
+                      approvalPending: false,
+                      approvalExecuting: decision === 'approved',
+                    }
+              ),
+            }
+      )
+    );
+
+    if (decision === 'approved' && taskExecutionId) {
+      startPollingTask(taskExecutionId, targetConversationId, messageId, approvalId);
+    }
+  }, [activeConversationId, startPollingTask]);
+
+  return {
+    conversations,
+    activeConversation,
+    activeConversationId,
+    isLoading,
+    activeModel,
+    setActiveModel,
+    sendMessage,
+    stopGenerating,
+    createNewChat,
+    switchConversation,
+    deleteConversation,
+    reset,
+    handleApprovalDecided,
+    // §21.3：思考面板折叠态切换（MessageBubble → ThinkingIndicator）
+    toggleThinking,
+  };
+}
+
+// =============================================================================
+// 回答分段工具（§20 F2.1 / F2.2）
+// =============================================================================
+
+/**
+ * 向分段列表追加一段流式文本。
+ *
+ * 归并规则：
+ * - 与**最后一段**同 branch → 追加到该段（LLM 流式输出同一分支会多次推送）
+ * - 否则新起一段（换了分支，或首段）
+ * - branch 为空串（老后端）时同样按「续最后一段」处理，退化为改动前行为
+ *
+ * 为什么只比较「最后一段」而不是查找全表：分支内容是一次性连续推送的
+ * （节点跑完才推），不会出现 A → B → A 交错。
+ *
+ * @param segments 已有分段（可能为 undefined）
+ * @param branch 本次推送的分支标记
+ * @param text 本次推送的文本片段
+ * @returns 新的分段数组（不修改入参）
+ */
+function appendSegment(
+  segments: Message['segments'],
+  branch: AnswerBranch | '',
+  text: string,
+): SegmentDraft[] {
+  const next: SegmentDraft[] = [...(segments ?? [])];
+  const last = next[next.length - 1];
+  if (last && last.branch === branch) {
+    next[next.length - 1] = { ...last, content: last.content + text };
+  } else {
+    next.push({ branch, content: text });
+  }
+  return next;
+}
+
+/**
+ * 将分段拼接为完整文本（作为发送给后端的历史消息载体）。
+ *
+ * 只加一个空行分隔不同分段；同分支内的内容保持原样（那是模型自己排的版）。
+ */
+function joinSegments(
+  segments: Message['segments'],
+): string {
+  if (!segments || segments.length === 0) return '';
+  return segments
+    .map(segment => segment.content)
+    .filter(content => content.length > 0)
+    .join('\n\n');
+}
+
+function mapBackendConversation(conversation: BackendConversation): Conversation {
+  return {
+    id: String(conversation.id),
+    title: conversation.title,
+    model: conversation.model,
+    messages: [welcomeMessage],
+    createdAt: parseBackendDate(conversation.created_at),
+    updatedAt: parseBackendDate(conversation.updated_at),
+  };
+}
+
+function mapBackendMessage(message: BackendMessage): Message {
+  return {
+    id: String(message.id),
+    role: message.message_type === 'human' ? 'user' :
+        message.message_type === 'ai' ? 'assistant' : 'system',
+    content: message.content,
+    attachments: message.additional_kwargs?.attachments?.map(mapBackendAttachment),
+    thinkingContent: message.additional_kwargs?.thinking_content,
+    // §34 P3：引用来自消息的 additional_kwargs（后端落库时写入），刷新后仍可还原
+    sources: Array.isArray(message.additional_kwargs?.sources)
+        ? (message.additional_kwargs.sources as KnowledgeSource[])
+        : undefined,
+    timestamp: parseBackendDate(message.created_at),
+  };
+}
+
+/**
+ * 将审批单映射为审批卡片消息（刷新/断线后重建可交互或只读卡片）
+ */
+function mapBackendApproval(approval: BackendApproval): ApprovalData {
+  return {
+    id: approval.id,
+    approval_type: approval.approval_type || 'update',
+    target_table: approval.target_table || '',
+    tool_params: approval.tool_params || {},
+    actions: approval.actions?.map(action => ({
+      approval_type: action.approval_type || 'update',
+      target_table: action.target_table || '',
+      tool_params: action.tool_params || {},
+    })),
+    requester_id: approval.requester_id || undefined,
+    created_at: approval.created_at || undefined,
+    status: (approval.status as ApprovalData['status']) || 'pending',
+    approved_by: approval.approved_by || undefined,
+    decision_reason: approval.decision_reason || undefined,
+    updated_at: approval.updated_at || undefined,
+  };
+}
+
+/**
+ * 将审批卡片合并进历史消息（按创建时间插入到对应位置，避免与 welcome 消息重复叠加）。
+ * 后端消息与审批单是两个独立数据源：审批单在用户消息与 AI 回答之间触发，
+ * 这里按 created_at 近似对齐插入到原消息流中（无明确锚点时追加到末尾）。
+ */
+function reconcileApprovalMessages(messages: Message[], approvals: BackendApproval[]): Message[] {
+  if (approvals.length === 0) return messages;
+
+  const realMessages = messages.filter(m => m.id !== welcomeMessage.id);
+
+  const cardMessages: Message[] = approvals.map(approval => {
+    const card = mapBackendApproval(approval);
+    return {
+      id: `${card.id}_approval`,
+      role: 'assistant',
+      content: '',
+      approval: card,
+      timestamp: parseBackendDate(card.created_at),
+    };
+  });
+
+  // 与历史消息按时间排序合并（审批卡通常紧跟触发它的用户消息之后）
+  const merged = [...realMessages, ...cardMessages].sort(
+    (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
+  );
+  return merged;
+}
+
+/**
+ * 将追问单映射为追问卡片消息（刷新/断线后重建可交互或只读卡片）
+ */
+function mapBackendClarification(clarify: BackendClarification): ClarificationData {
+  const questions = clarify.questions && clarify.questions.length
+    ? clarify.questions.map(String)
+    : clarify.question ? [clarify.question] : [];
+  const answers = clarify.answers && clarify.answers.length
+    ? clarify.answers.map(String)
+    : clarify.answer ? [clarify.answer] : null;
+  return {
+    id: clarify.id,
+    question: questions[0] || clarify.question || '',
+    questions,
+    status: (clarify.status as ClarificationData['status']) || 'pending',
+    requester_id: clarify.requester_id || undefined,
+    created_at: clarify.created_at || undefined,
+    answer: answers?.[0] ?? clarify.answer,
+    answers,
+    canceled: Boolean(clarify.canceled),
+    answered_by: clarify.answered_by,
+    answered_at: clarify.answered_at,
+  };
+}
+
+/**
+ * 将追问卡片合并进历史消息（与审批卡片同理，按创建时间近似对齐插入原消息流）。
+ */
+function reconcileClarificationMessages(messages: Message[], clarifies: BackendClarification[]): Message[] {
+  if (clarifies.length === 0) return messages;
+
+  const realMessages = messages.filter(m => m.id !== welcomeMessage.id);
+
+  const cardMessages: Message[] = clarifies.map(clarify => {
+    const card = mapBackendClarification(clarify);
+    return {
+      id: `${card.id}_clarify`,
+      role: 'assistant',
+      content: '',
+      clarification: card,
+      timestamp: parseBackendDate(card.created_at),
+    };
+  });
+
+  const merged = [...realMessages, ...cardMessages].sort(
+    (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
+  );
+  return merged;
+}
+
+function parseBackendDate(value: string | undefined): Date {
+  if (!value) return new Date();
+  const parsed = new Date(value.replace(' ', 'T'));
+  return Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+}
+
+function withWelcomeMessage(messages: Message[]): Message[] {
+  return messages.length > 0 ? messages : [welcomeMessage];
+}
+
+function isRealMessage(message: Message): boolean {
+  return message.id !== welcomeMessage.id
+    && (Boolean(message.content.trim()) || Boolean(message.attachments?.length))
+    && !message.isStreaming;
+}
+
+function createErrorMessage(content: string): Message {
+  return {
+    id: generateId(),
+    role: 'assistant',
+    content,
+    timestamp: new Date(),
+  };
+}
+
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : '未知错误';
+}
+
+function buildTitle(content: string): string {
+  return content.length > 20 ? `${content.slice(0, 20)}...` : content;
+}
