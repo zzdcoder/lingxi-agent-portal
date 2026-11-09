@@ -22,3 +22,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Windows / Git Bash 误生成的临时文件
+nul
+*.stackdump
