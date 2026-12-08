@@ -1,9 +1,10 @@
 import { motion } from 'framer-motion';
-import { User, Sparkles, Paperclip } from 'lucide-react';
+import { User, Sparkles, Paperclip, Clock } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { HTMLAttributes, ReactNode } from 'react';
 import type { AnswerBranch, Message } from '../types';
+import { rateLimitMessage } from '../services/llm';
 import { CodeBlock } from './CodeBlock';
 import { TypingIndicator } from './TypingIndicator';
 import { ThinkingIndicator } from './ThinkingIndicator';
@@ -115,11 +116,14 @@ export function MessageBubble({ message, index, onApprovalDecided, onToggleThink
    * 会渲染出一个空壳，用户看不到「正在思考」的反馈。
    */
   const hasRenderablePayload = hasContent || hasThinking || hasToolProgress;
-  const shouldRenderBubble = hasApproval
-    ? hasRenderablePayload
-    : hasClarification && !clarificationSettled
-      ? false
-      : true;
+  // 限流提示单独成气泡：此时没有正文，不再渲染空气泡
+  const shouldRenderBubble = message.rateLimit
+    ? false
+    : hasApproval
+      ? hasRenderablePayload
+      : hasClarification && !clarificationSettled
+        ? false
+        : true;
 
   return (
     <motion.div
@@ -171,6 +175,14 @@ export function MessageBubble({ message, index, onApprovalDecided, onToggleThink
         {/* 追问卡片（LLM 信息不足时向用户追问） */}
         {!hasApproval && hasClarification && clarificationData && (
           <ClarificationCard clarification={clarificationData} submitting={message.clarificationPending} />
+        )}
+
+        {/* 限流提示气泡：请求过于频繁、并发已满或当日额度用尽 */}
+        {isAssistant && message.rateLimit && (
+          <div className="flex items-start gap-2.5 px-4 py-3 rounded-2xl rounded-tl-sm max-w-full text-sm text-amber-200 bg-amber-500/10 border border-amber-500/25">
+            <Clock size={16} className="flex-shrink-0 mt-0.5 text-amber-300" />
+            <span>{rateLimitMessage(message.rateLimit)}</span>
+          </div>
         )}
 
         {/* 普通气泡：有内容就渲染（与卡片并存），分段展示 */}

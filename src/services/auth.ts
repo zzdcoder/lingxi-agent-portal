@@ -3,6 +3,8 @@
  * 封装与后端 /api/auth 相关的所有 HTTP 请求，包括验证码、注册、登录和用户信息查询
  */
 
+import { rateLimitMessage, toRateLimitNotice } from './llm';
+
 const API_BASE = '/api';
 
 /** 验证码响应数据结构 */
@@ -57,7 +59,9 @@ export async function login(
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({}));
-    throw new Error(data.detail || '登录失败，请检查用户名和密码');
+    // 登录接口按 IP 限流：命中时 detail 是对象而非文案，转成可读提示
+    const rateLimit = toRateLimitNotice(data.detail);
+    throw new Error(rateLimit ? rateLimitMessage(rateLimit) : data.detail || '登录失败，请检查用户名和密码');
   }
   return res.json();
 }

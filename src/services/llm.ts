@@ -10,7 +10,15 @@
  * @module services/llm
  */
 
-import type { AnswerBranch, ApprovalDecision, Attachment, KnowledgeSource } from '../types';
+import type {
+  AnswerBranch,
+  ApprovalDecision,
+  Attachment,
+  KnowledgeSource,
+  RateLimitCode,
+  RateLimitNotice,
+} from '../types';
+import { RATE_LIMIT_CODES } from '../types';
 
 // API 基础路径（从环境变量读取，默认 /api）
 const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '/api').replace(/\/$/, '');
@@ -95,6 +103,70 @@ export interface StreamCallbacks {
   onStatus?: (status: string, payload: Record<string, unknown>) => void;
   onDone?: () => void;
   onError?: (error: Error) => void;
+  /**
+   * 限流回调：后端在流开始前拒绝了本次请求（过于频繁 / 并发已满 / 当日额度用尽）
+   *
+   * 与 onError 分开，调用方据此展示「稍后重试」类提示，而不是「请求出错」。
+   */
+  onRateLimited?: (error: RateLimitError) => void;
+}
+
+/**
+ * 限流错误
+ *
+ * 后端在流开始前返回 HTTP 429（或额度校验不可用的 503），
+ * 响应体为 `{ "detail": { "code", "scope", "retry_after" } }`。
+ */
+export class RateLimitError extends Error {
+  readonly code: RateLimitCode;
+  readonly retryAfter: number;
+
+  constructor(notice: RateLimitNotice) {
+    super(rateLimitMessage(notice));
+    this.name = 'RateLimitError';
+    this.code = notice.code;
+    this.retryAfter = notice.retryAfter;
+  }
+}
+
+/** 把等待秒数转成适合阅读的时长 */
+function formatWait(seconds: number): string {
+  if (seconds >= 3600) return `约 ${Math.ceil(seconds / 3600)} 小时`;
+  if (seconds >= 60) return `约 ${Math.ceil(seconds / 60)} 分钟`;
+  return `${Math.max(seconds, 1)} 秒`;
+}
+
+/** 限流提示文案（气泡与登录页共用） */
+export function rateLimitMessage(notice: RateLimitNotice): string {
+  const wait = formatWait(notice.retryAfter);
+  switch (notice.code) {
+    case 'RATE_LIMITED':
+      return `发送得太快了，${wait}后再试`;
+    case 'CONCURRENCY_LIMITED':
+      return '你还有正在处理的对话，请等它结束后再发送';
+    case 'GLOBAL_CONCURRENCY_LIMITED':
+      return `当前使用人数较多，${wait}后再试`;
+    case 'BUDGET_EXCEEDED':
+      return '今日的使用额度已用完，明天零点自动重置';
+    case 'BUDGET_UNAVAILABLE':
+      return `额度校验服务暂时不可用，${wait}后重试`;
+  }
+}
+
+/** 从响应体 `detail` 中识别限流契约；不是限流响应时返回 null */
+export function toRateLimitNotice(detail: unknown): RateLimitNotice | null {
+  if (!detail || typeof detail !== 'object') return null;
+  const { code, retry_after } = detail as Record<string, unknown>;
+  if (typeof code !== 'string' || !(RATE_LIMIT_CODES as readonly string[]).includes(code)) return null;
+  return { code: code as RateLimitCode, retryAfter: Number(retry_after) || 0 };
+}
+
+/** 非成功响应 → 限流错误；其他情况返回 null，由调用方按通用错误处理 */
+async function toRateLimitError(res: Response): Promise<RateLimitError | null> {
+  // 429 = 限流；503 = 额度校验依赖不可用。其余状态码不参与识别
+  if (res.status !== 429 && res.status !== 503) return null;
+  const notice = toRateLimitNotice((await res.json().catch(() => null))?.detail);
+  return notice ? new RateLimitError(notice) : null;
 }
 
 // ==========================================
@@ -188,9 +260,9 @@ export function streamChat(
     signal: controller.signal,
   })
   .then(async (res) => {
-    // 检查响应状态
+    // 检查响应状态（限流在流开始前返回，单独识别以便前端展示重试提示）
     if (!res.ok || !res.body) {
-      throw new Error(`请求失败，请稍后重试（${res.status}）`);
+      throw (await toRateLimitError(res)) ?? new Error(`请求失败，请稍后重试（${res.status}）`);
     }
 
     // 读取 SSE 流
@@ -288,7 +360,11 @@ export function streamChat(
   .catch((err) => {
     // 忽略中止错误
     if (err.name !== 'AbortError') {
-      callbacks.onError?.(err);
+      if (err instanceof RateLimitError) {
+        callbacks.onRateLimited?.(err);
+      } else {
+        callbacks.onError?.(err);
+      }
     }
   });
 
@@ -562,7 +638,7 @@ async function requestJson<T>(path: string, options: RequestInit = {}): Promise<
 
   // 检查响应状态
   if (!res.ok) {
-    throw new Error(`请求失败，请稍后重试（${res.status}）`);
+    throw (await toRateLimitError(res)) ?? new Error(`请求失败，请稍后重试（${res.status}）`);
   }
 
   // 解析 JSON

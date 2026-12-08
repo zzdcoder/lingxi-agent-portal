@@ -135,6 +135,29 @@ export interface ToolProgress {
   timestamp: Date;
 }
 
+/** 限流原因码（后端限流响应体 `detail.code`） */
+export const RATE_LIMIT_CODES = [
+  /** 发送过于频繁 */
+  'RATE_LIMITED',
+  /** 同一用户同时进行的对话过多 */
+  'CONCURRENCY_LIMITED',
+  /** 全站并发已满 */
+  'GLOBAL_CONCURRENCY_LIMITED',
+  /** 当日 token 额度已用完 */
+  'BUDGET_EXCEEDED',
+  /** 额度校验服务暂时不可用 */
+  'BUDGET_UNAVAILABLE',
+] as const;
+
+export type RateLimitCode = (typeof RATE_LIMIT_CODES)[number];
+
+/** 限流提示信息 */
+export interface RateLimitNotice {
+  code: RateLimitCode;
+  /** 建议等待秒数（0 表示后端未给出） */
+  retryAfter: number;
+}
+
 export interface Message {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -159,6 +182,13 @@ export interface Message {
    * 避免「正在读推理过程时被新内容顶开」。缺省 = 展开。
    */
   thinkingCollapsed?: boolean;
+  /**
+   * 限流提示（后端在流开始前返回 429 / 503）
+   *
+   * 请求被限流或当日额度用尽时，这条 assistant 消息不渲染正文，
+   * 改为展示一条提示气泡；文案由 rateLimitMessage 根据 code 生成。
+   */
+  rateLimit?: RateLimitNotice;
   /** 工具调用进度列表（§21.2，任务分支实时展示） */
   toolProgress?: ToolProgress[];
   /**

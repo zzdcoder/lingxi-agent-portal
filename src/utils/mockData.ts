@@ -3,14 +3,14 @@ import { generateId } from './id';
 
 export const models: ModelInfo[] = [
   {
-    id: 'qwen3.8-max-0902',
-    name: 'qwen3.8-max-0902',
+    id: 'qwen4-max',
+    name: 'qwen4-max',
     description: '千问最新旗舰模型',
     icon: 'sparkles',
   },
   {
-    id: 'qwen-turbo',
-    name: 'Qwen Turbo',
+    id: 'qwen4-35b-a3b',
+    name: 'qwen4-35b-a3b',
     description: '快速通用对话模型',
     icon: 'brain',
   },

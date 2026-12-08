@@ -790,6 +790,30 @@ export function useChat(enabled: boolean = true) {
           setIsLoading(false);
           abortRef.current = null;
         },
+        onRateLimited: (err) => {
+          // 限流不是故障：把等待中的空回答换成一条提示气泡
+          setConversations(prev =>
+            prev.map(item =>
+              item.id === conversationId
+                ? {
+                    ...item,
+                    messages: item.messages.map(message =>
+                      message.id === assistantId
+                        ? {
+                            ...message,
+                            rateLimit: { code: err.code, retryAfter: err.retryAfter },
+                            isStreaming: false,
+                            isThinking: false,
+                          }
+                        : message
+                    ),
+                  }
+                : item
+            )
+          );
+          setIsLoading(false);
+          abortRef.current = null;
+        },
       });
       abortRef.current = { ...stream, conversation_id: conversationId, assistantId };
     } catch (err) {
