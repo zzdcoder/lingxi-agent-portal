@@ -29,7 +29,7 @@ function App() {
     conversations,
     activeConversation,
     activeConversationId,
-    isLoading,
+    isConversationStreaming,
     activeModel,
     setActiveModel,
     sendMessage,
@@ -157,7 +157,7 @@ function App() {
                         toggleThinking(activeConversationId, messageId, collapsed)
                       }
                     />
-                    <ChatInput onSend={sendMessage} onStop={stopGenerating} isLoading={isLoading} />
+                    <ChatInput onSend={sendMessage} onStop={stopGenerating} isLoading={isConversationStreaming} />
                   </motion.div>
                 </AnimatePresence>
               </>

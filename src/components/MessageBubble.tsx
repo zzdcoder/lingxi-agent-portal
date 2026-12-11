@@ -1,9 +1,9 @@
 import { motion } from 'framer-motion';
-import { User, Sparkles, Paperclip, Clock } from 'lucide-react';
+import { User, Sparkles, Paperclip, Clock, Loader2 } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import type { HTMLAttributes, ReactNode } from 'react';
-import type { AnswerBranch, Message } from '../types';
+import type { AnswerBranch, Attachment, Message } from '../types';
 import { rateLimitMessage } from '../services/llm';
 import { CodeBlock } from './CodeBlock';
 import { TypingIndicator } from './TypingIndicator';
@@ -75,6 +75,8 @@ export function MessageBubble({ message, index, onApprovalDecided, onToggleThink
   const isAssistant = message.role === 'assistant';
   const isThinking = isAssistant && message.isThinking;
   const hasAttachments = Boolean(message.attachments?.length);
+  const imageAttachments = message.attachments?.filter(isImageAttachment) ?? [];
+  const textAttachments = message.attachments?.filter(attachment => !isImageAttachment(attachment)) ?? [];
   const hasApproval = Boolean(message.approval);
   const approvalData = message.approval;
   const hasClarification = Boolean(message.clarification);
@@ -115,7 +117,7 @@ export function MessageBubble({ message, index, onApprovalDecided, onToggleThink
    * §21.3 补充：思考过程与工具进度也算「有内容」—— 否则纯思考阶段（还没有正文）
    * 会渲染出一个空壳，用户看不到「正在思考」的反馈。
    */
-  const hasRenderablePayload = hasContent || hasThinking || hasToolProgress;
+  const hasRenderablePayload = hasContent || hasThinking || hasToolProgress || Boolean(message.statusText);
   // 限流提示单独成气泡：此时没有正文，不再渲染空气泡
   const shouldRenderBubble = message.rateLimit
     ? false
@@ -218,14 +220,45 @@ export function MessageBubble({ message, index, onApprovalDecided, onToggleThink
             </div>
           )}
 
+          {isAssistant && message.isStreaming && message.statusText && !hasContent && (
+            <div className="flex items-center gap-2 py-1 text-sm text-surface-400">
+              <Loader2 size={14} className="animate-spin text-primary-300" />
+              {message.statusText}
+            </div>
+          )}
+
           {/* Answering phase：还没有任何内容可渲染时的等待动画 */}
           {isAssistant && message.isStreaming && !hasRenderablePayload && !hasAttachments && (
             <TypingIndicator />
           )}
 
-          {hasAttachments && (
+          {imageAttachments.length > 0 && (
+            <div className={`mb-2 grid gap-2 ${imageAttachments.length === 1 ? 'grid-cols-1' : 'grid-cols-2'}`}>
+              {imageAttachments.map(attachment => (
+                <a
+                  key={attachment.id}
+                  href={attachment.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={`查看原图：${attachment.name}`}
+                  className="block overflow-hidden rounded-xl border border-surface-700/40 bg-surface-900/50 transition-colors hover:border-primary-500/50"
+                >
+                  <img
+                    src={attachment.thumbUrl || attachment.url}
+                    alt={attachment.name}
+                    width={attachment.width}
+                    height={attachment.height}
+                    loading="lazy"
+                    className="max-h-72 h-auto w-full object-contain"
+                  />
+                </a>
+              ))}
+            </div>
+          )}
+
+          {textAttachments.length > 0 && (
             <div className="mb-2 space-y-1.5">
-              {message.attachments?.map((attachment) => (
+              {textAttachments.map((attachment) => (
                 <a
                   key={attachment.id}
                   href={attachment.url}
@@ -360,13 +393,29 @@ export function MessageBubble({ message, index, onApprovalDecided, onToggleThink
           </div>
         )}
 
-        {/* Timestamp */}
-        <span className="text-[10px] text-surface-600 mt-1.5 px-1 opacity-0 group-hover:opacity-100 transition-opacity duration-300">
-          {message.timestamp.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
-        </span>
+        {/* 消息元信息：首字延迟常显（仅本轮回答有），时间戳悬停显示 */}
+        <div className="flex items-center gap-2 mt-1.5 px-1">
+          {isAssistant && message.ttftMs !== undefined && (
+            <span className="text-[10px] text-surface-500">
+              首字延迟 {formatFirstTokenDelay(message.ttftMs)}
+            </span>
+          )}
+          <span className="text-[10px] text-surface-600 opacity-0 group-hover:opacity-100 transition-opacity duration-300">
+            {message.timestamp.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })}
+          </span>
+        </div>
       </div>
     </motion.div>
   );
+}
+
+/** 首字延迟展示格式：不足 1 秒显示毫秒，满 1 秒显示两位小数的秒 */
+function formatFirstTokenDelay(ms: number): string {
+  return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(2)}s`;
+}
+
+function isImageAttachment(attachment: Attachment): boolean {
+  return attachment.kind === 'image' || attachment.mimeType.toLowerCase().startsWith('image/');
 }
 
 function formatFileSize(size: number): string {

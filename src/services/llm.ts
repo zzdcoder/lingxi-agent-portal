@@ -54,6 +54,7 @@ export interface BackendMessage {
 export interface ChatMessage {
   role: 'user' | 'assistant' | 'system';
   content: string;
+  /** 仅末条用户消息携带；streamChat 会将其序列化为请求体顶层字段。 */
   attachment_ids?: string[];
 }
 
@@ -252,10 +253,12 @@ export function streamChat(
       ...getAuthHeaders(),
     },
     body: JSON.stringify({
-      messages,
+      // AgentChatRequest.messages 只传 LangChain 消息；图片 ID 按后端契约放在请求体顶层。
+      messages: messages.map(({ role, content }) => ({ role, content })),
       model,
       conversation_id: conversationId,
       stream: true,
+      attachment_ids: messages.at(-1)?.attachment_ids ?? [],
     }),
     signal: controller.signal,
   })
@@ -596,18 +599,27 @@ interface BackendAttachment {
   content_type?: string;
   size: number;
   url: string;
+  kind?: 'image' | 'file';
+  width?: number;
+  height?: number;
+  thumb_url?: string;
 }
 
 /**
  * 映射后端附件模型到前端模型
  */
 export function mapBackendAttachment(attachment: BackendAttachment): Attachment {
+  const mimeType = attachment.mimeType || attachment.content_type || 'application/octet-stream';
   return {
     id: String(attachment.id),
     name: attachment.name || attachment.original_name || '未命名附件',
-    mimeType: attachment.mimeType || attachment.content_type || 'application/octet-stream',
+    mimeType,
     size: attachment.size,
     url: attachment.url,
+    kind: attachment.kind || (mimeType.startsWith('image/') ? 'image' : 'file'),
+    width: attachment.width,
+    height: attachment.height,
+    thumbUrl: attachment.thumb_url || attachment.url,
   };
 }
 

@@ -10,6 +10,7 @@ import type {
 } from '../types';
 import type { ApprovalDecisionResult } from '../components/ApprovalCard';
 import { generateId } from '../utils/id';
+import { compressImage, isImageFile } from '../utils/image';
 import { welcomeMessage } from '../utils/mockData';
 import {
   createConversation as createBackendConversation,
@@ -45,7 +46,6 @@ const TASK_POLL_MAX_ATTEMPTS = 90;   // 2s × 90 ≈ 3 分钟
 
 interface RunningStream {
   abort: () => void;
-  conversation_id: string;
   assistantId: string;
 }
 
@@ -75,9 +75,11 @@ interface PendingTaskPoll {
 export function useChat(enabled: boolean = true) {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string>('');
-  const [isLoading, setIsLoading] = useState(false);
+  // 正在生成回答的对话 ID 集合：生成中状态按对话记录，多个对话可以同时生成，互不锁输入框
+  const [streamingIds, setStreamingIds] = useState<Set<string>>(() => new Set());
   const [activeModel, setActiveModel] = useState(DEFAULT_MODEL);
-  const abortRef = useRef<RunningStream | null>(null);
+  // 进行中的流句柄，按对话 ID 存放（每个对话同一时间最多一路）
+  const abortRef = useRef<Map<string, RunningStream>>(new Map());
   const hasLoadedRef = useRef(false);
 
   const loadConversationMessages = useCallback(async (conversationId: string) => {
@@ -319,11 +321,27 @@ export function useChat(enabled: boolean = true) {
   // 组件卸载 / 会话重置时清理所有轮询定时器，避免内存泄漏与卸载后 setState
   useEffect(() => clearAllPolls, [clearAllPolls]);
 
+  /** 标记某对话进入「生成中」 */
+  const markStreaming = useCallback((conversationId: string) => {
+    setStreamingIds(prev => new Set(prev).add(conversationId));
+  }, []);
+
+  /** 结束某对话的「生成中」状态，并移除它的流句柄 */
+  const unmarkStreaming = useCallback((conversationId: string) => {
+    abortRef.current.delete(conversationId);
+    setStreamingIds(prev => {
+      if (!prev.has(conversationId)) return prev;
+      const next = new Set(prev);
+      next.delete(conversationId);
+      return next;
+    });
+  }, []);
+
   const sendMessage = useCallback(async (content: string, files: File[] = []) => {
     const trimmedContent = content.trim();
-    if (!trimmedContent || isLoading) return;
-
-    setIsLoading(true);
+    const hasImages = files.some(isImageFile);
+    if ((!trimmedContent && !hasImages) || streamingIds.has(activeConversationId)) return;
+    const conversationTitle = buildTitle(trimmedContent || '图片消息');
 
     let conversationId = activeConversationId;
 
@@ -331,12 +349,14 @@ export function useChat(enabled: boolean = true) {
       let conversation = conversations.find(item => item.id === conversationId);
 
       if (!conversation) {
-        const backendConversation = await createBackendConversation(buildTitle(trimmedContent), activeModel);
+        const backendConversation = await createBackendConversation(conversationTitle, activeModel);
         conversation = mapBackendConversation(backendConversation);
         conversationId = conversation.id;
         setActiveConversationId(conversationId);
         setConversations(prev => [conversation!, ...prev]);
       }
+
+      markStreaming(conversationId);
 
       let historyMessages = conversation.messages;
       if (historyMessages.length <= 1) {
@@ -355,7 +375,10 @@ export function useChat(enabled: boolean = true) {
         }
       }
 
-      const uploadedAttachments = await Promise.all(files.map(file => uploadAttachment(conversationId || undefined, file)));
+      const uploadedAttachments = await Promise.all(files.map(async file => {
+        const fileToUpload = isImageFile(file) ? await compressImage(file) : file;
+        return uploadAttachment(conversationId || undefined, fileToUpload);
+      }));
       const userMessage: Message = {
         id: generateId(),
         role: 'user',
@@ -384,7 +407,7 @@ export function useChat(enabled: boolean = true) {
             ? {
                 ...item,
                 title: item.messages.length <= 1
-                  ? buildTitle(trimmedContent)
+                  ? conversationTitle
                   : item.title,
                 messages: [...item.messages, userMessage, assistantMessage],
                 updatedAt: new Date(),
@@ -393,12 +416,16 @@ export function useChat(enabled: boolean = true) {
         )
       );
 
+      // 后端图片入口只接受图片 ID；文本附件仍保留在消息中展示，但不进入视觉链路。
+      const imageAttachmentIds = uploadedAttachments
+        .filter(attachment => attachment.kind === 'image' || attachment.mimeType.toLowerCase().startsWith('image/'))
+        .map(attachment => attachment.id);
+
       const historyApiMessages = historyMessages
         .filter(isRealMessage)
         .map(message => ({
           role: message.role,
           content: message.content,
-          attachment_ids: message.attachments?.map(attachment => attachment.id),
         }));
 
       const apiMessages = [
@@ -406,9 +433,13 @@ export function useChat(enabled: boolean = true) {
         {
           role: userMessage.role,
           content: userMessage.content,
-          attachment_ids: uploadedAttachments.map(attachment => attachment.id),
+          attachment_ids: imageAttachmentIds,
         },
       ];
+
+      // 首字延迟（前端实测）：从发起请求到第一帧正文到达的耗时，只在首帧记录一次
+      const requestStartedAt = performance.now();
+      let ttftMs: number | undefined;
 
       const stream = streamChat(apiMessages, activeModel, conversationId, {
         onThinking: (text) => {
@@ -487,6 +518,24 @@ export function useChat(enabled: boolean = true) {
           );
         },
         onStatus: (status, payload) => {
+          const statusMessage = typeof payload.message === 'string'
+            ? payload.message
+            : status.startsWith('正在') ? status : '';
+          if (statusMessage) {
+            setConversations(prev =>
+              prev.map(item =>
+                item.id === conversationId
+                  ? {
+                      ...item,
+                      messages: item.messages.map(message =>
+                        message.id === assistantId ? { ...message, statusText: statusMessage } : message
+                      ),
+                    }
+                  : item
+              )
+            );
+            return;
+          }
           if (status === 'approval_required') {
             // 写操作进入人工审批：将审批卡片数据挂载到当前 assistant 消息
             const approvalId = String(payload.approval_id ?? '');
@@ -727,6 +776,9 @@ export function useChat(enabled: boolean = true) {
           //
           // content 仍保持「全部分段按顺序拼接」—— 它是发送给后端的
           // 历史消息载体，必须和界面看到的文字一致，否则多轮对话会丢上下文。
+          if (ttftMs === undefined) {
+            ttftMs = Math.round(performance.now() - requestStartedAt);
+          }
           setConversations(prev =>
             prev.map(item =>
               item.id === conversationId
@@ -739,8 +791,10 @@ export function useChat(enabled: boolean = true) {
                         ...message,
                         segments,
                         content: joinSegments(segments),
+                        statusText: undefined,
                         isThinking: false,
                         isStreaming: true,
+                        ttftMs,
                       };
                     }),
                   }
@@ -764,8 +818,7 @@ export function useChat(enabled: boolean = true) {
                 : item
             )
           );
-          setIsLoading(false);
-          abortRef.current = null;
+          unmarkStreaming(conversationId);
         },
         onError: (err) => {
           setConversations(prev =>
@@ -787,8 +840,7 @@ export function useChat(enabled: boolean = true) {
                 : item
             )
           );
-          setIsLoading(false);
-          abortRef.current = null;
+          unmarkStreaming(conversationId);
         },
         onRateLimited: (err) => {
           // 限流不是故障：把等待中的空回答换成一条提示气泡
@@ -811,11 +863,10 @@ export function useChat(enabled: boolean = true) {
                 : item
             )
           );
-          setIsLoading(false);
-          abortRef.current = null;
+          unmarkStreaming(conversationId);
         },
       });
-      abortRef.current = { ...stream, conversation_id: conversationId, assistantId };
+      abortRef.current.set(conversationId, { ...stream, assistantId });
     } catch (err) {
       const errorMessage = createErrorMessage(`发送失败：${getErrorMessage(err)}`);
       setConversations(prev =>
@@ -825,23 +876,22 @@ export function useChat(enabled: boolean = true) {
             : item
         )
       );
-      setIsLoading(false);
-      abortRef.current = null;
+      unmarkStreaming(conversationId);
+      throw err;
     }
-  }, [activeConversationId, activeModel, conversations, isLoading]);
+  }, [activeConversationId, activeModel, conversations, streamingIds, markStreaming, unmarkStreaming]);
 
+  /** 停止当前对话正在生成的回答（只作用于当前打开的对话，不影响其他对话的流） */
   const stopGenerating = useCallback(() => {
-    const runningStream = abortRef.current;
+    const runningStream = abortRef.current.get(activeConversationId);
     runningStream?.abort();
-    abortRef.current = null;
-    setIsLoading(false);
+    unmarkStreaming(activeConversationId);
 
-    const targetConversationId = runningStream?.conversation_id || activeConversationId;
     const targetAssistantId = runningStream?.assistantId;
 
     setConversations(prev =>
       prev.map(conversation =>
-        conversation.id === targetConversationId
+        conversation.id === activeConversationId
           ? {
               ...conversation,
               messages: conversation.messages.map(message =>
@@ -855,7 +905,7 @@ export function useChat(enabled: boolean = true) {
           : conversation
       )
     );
-  }, [activeConversationId]);
+  }, [activeConversationId, unmarkStreaming]);
 
   /**
    * 切换某条消息的思考面板折叠态（§21.3）
@@ -938,9 +988,10 @@ export function useChat(enabled: boolean = true) {
     clearAllPolls();
     setConversations([]);
     setActiveConversationId('');
-    setIsLoading(false);
+    abortRef.current.forEach(stream => stream.abort());
+    abortRef.current.clear();
+    setStreamingIds(new Set());
     setActiveModel(DEFAULT_MODEL);
-    abortRef.current = null;
     hasLoadedRef.current = false;
   }, [clearAllPolls]);
 
@@ -990,11 +1041,15 @@ export function useChat(enabled: boolean = true) {
     }
   }, [activeConversationId, startPollingTask]);
 
+  // 输入框只关心**当前打开的对话**是否在生成
+  const isConversationStreaming = streamingIds.has(activeConversationId);
+
   return {
     conversations,
     activeConversation,
     activeConversationId,
-    isLoading,
+    isConversationStreaming,
+    streamingIds,
     activeModel,
     setActiveModel,
     sendMessage,

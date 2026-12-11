@@ -4,8 +4,11 @@ export interface Attachment {
   mimeType: string;
   size: number;
   url: string;
+  kind?: 'image' | 'file';
+  width?: number;
+  height?: number;
+  thumbUrl?: string;
 }
-
 
 /** 审批操作类型 */
 export type ApprovalType = 'insert' | 'update' | 'delete';
@@ -171,6 +174,8 @@ export interface Message {
   attachments?: Attachment[];
   timestamp: Date;
   isStreaming?: boolean;
+  /** 图片理解等长耗时阶段的状态提示 */
+  statusText?: string;
   /** 是否处于思考阶段（如 DeepSeek-R1 的 reasoning_content） */
   isThinking?: boolean;
   /** 思考过程的文本内容 */
@@ -208,6 +213,14 @@ export interface Message {
    * 决策已提交、等待后端恢复完成期间为 true，UI 展示「执行中」并启用轮询兜底。
    */
   approvalExecuting?: boolean;
+  /**
+   * 首字延迟（毫秒，前端实测）
+   *
+   * 从发起对话请求到收到**第一帧正文**（SSE `content` 事件）的耗时，
+   * 思考过程、工具进度、状态事件均不计入首字。
+   * 仅本轮回答实时可得，刷新页面后从历史消息重建时没有该字段。
+   */
+  ttftMs?: number;
   /** 追问卡片数据（LLM 信息不足向用户追问，存在时渲染为追问卡片） */
   clarification?: ClarificationData;
   /** 是否已提交追问答案（等待后端恢复执行，按钮禁用） */
