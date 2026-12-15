@@ -4,6 +4,7 @@ import type {
   ApprovalData,
   ApprovalDecision,
   ClarificationData,
+  FileArtifact,
   KnowledgeSource,
   Message,
   Conversation,
@@ -31,6 +32,7 @@ import type {
   BackendConversation,
   BackendMessage,
 } from '../services/llm';
+import { listConversationArtifacts } from '../services/documents';
 
 const DEFAULT_MODEL = 'qwen-turbo';
 
@@ -84,16 +86,21 @@ export function useChat(enabled: boolean = true) {
 
   const loadConversationMessages = useCallback(async (conversationId: string) => {
     try {
-      const [backendMessages, backendApprovals, backendClarifies] = await Promise.all([
+      const [backendMessages, backendApprovals, backendClarifies, backendArtifacts] = await Promise.all([
         listMessages(conversationId),
         listApprovals(conversationId),
         listClarifies(conversationId),
+        // §45：产物独立于消息表存储，需单独拉取后回挂到消息上
+        listConversationArtifacts(conversationId),
       ]);
-      const messages = withWelcomeMessage(
-        reconcileClarificationMessages(
-          reconcileApprovalMessages(backendMessages.map(mapBackendMessage), backendApprovals),
-          backendClarifies,
-        )
+      const messages = attachArtifacts(
+        withWelcomeMessage(
+          reconcileClarificationMessages(
+            reconcileApprovalMessages(backendMessages.map(mapBackendMessage), backendApprovals),
+            backendClarifies,
+          )
+        ),
+        backendArtifacts,
       );
 
       setConversations(prev =>
@@ -339,9 +346,10 @@ export function useChat(enabled: boolean = true) {
 
   const sendMessage = useCallback(async (content: string, files: File[] = []) => {
     const trimmedContent = content.trim();
-    const hasImages = files.some(isImageFile);
-    if ((!trimmedContent && !hasImages) || streamingIds.has(activeConversationId)) return;
-    const conversationTitle = buildTitle(trimmedContent || '图片消息');
+    if ((!trimmedContent && files.length === 0) || streamingIds.has(activeConversationId)) return;
+    const conversationTitle = buildTitle(
+      trimmedContent || (files.length > 0 ? `文件：${files[0].name}` : '图片消息'),
+    );
 
     let conversationId = activeConversationId;
 
@@ -416,10 +424,11 @@ export function useChat(enabled: boolean = true) {
         )
       );
 
-      // 后端图片入口只接受图片 ID；文本附件仍保留在消息中展示，但不进入视觉链路。
-      const imageAttachmentIds = uploadedAttachments
-        .filter(attachment => attachment.kind === 'image' || attachment.mimeType.toLowerCase().startsWith('image/'))
-        .map(attachment => attachment.id);
+      // §45：图片与文档的 ID 一起上报，由**服务端**按 content_type 分流
+      // （图片走 §42 多模态链路，文档走 DocIR 链路）。
+      // 改造前这里只传图片 ID，导致 Word/Excel/PDF 附件「上传成功但模型看不见」——
+      // 现在服务端已能分流，前端不再自行过滤，避免两处口径不一致。
+      const attachmentIds = uploadedAttachments.map(attachment => attachment.id);
 
       const historyApiMessages = historyMessages
         .filter(isRealMessage)
@@ -433,7 +442,7 @@ export function useChat(enabled: boolean = true) {
         {
           role: userMessage.role,
           content: userMessage.content,
-          attachment_ids: imageAttachmentIds,
+          attachment_ids: attachmentIds,
         },
       ];
 
@@ -511,6 +520,31 @@ export function useChat(enabled: boolean = true) {
                         merged.push({ ...source, index: merged.length + 1 });
                       }
                       return { ...message, sources: merged };
+                    }),
+                  }
+                : item
+            )
+          );
+        },
+        onFile: (incoming) => {
+          // §45：agent 生成的文件产物，挂在同一条 assistant 消息上。
+          // 按 id 并集去重：一次任务里模型可能连续生成多个文件（先 docx 再 xlsx），
+          // 也可能因重试重复推送同一文件，直接覆盖会丢掉前面的产物。
+          setConversations(prev =>
+            prev.map(item =>
+              item.id === conversationId
+                ? {
+                    ...item,
+                    messages: item.messages.map(message => {
+                      if (message.id !== assistantId) return message;
+                      const merged: FileArtifact[] = [...(message.files || [])];
+                      const seen = new Set(merged.map(file => file.id));
+                      for (const file of incoming) {
+                        if (seen.has(file.id)) continue;
+                        seen.add(file.id);
+                        merged.push(file);
+                      }
+                      return { ...message, files: merged };
                     }),
                   }
                 : item
@@ -1137,6 +1171,9 @@ function mapBackendMessage(message: BackendMessage): Message {
     sources: Array.isArray(message.additional_kwargs?.sources)
         ? (message.additional_kwargs.sources as KnowledgeSource[])
         : undefined,
+    artifactIds: Array.isArray(message.additional_kwargs?.artifact_ids)
+        ? (message.additional_kwargs.artifact_ids as unknown[]).map(String)
+        : undefined,
     timestamp: parseBackendDate(message.created_at),
   };
 }
@@ -1250,6 +1287,103 @@ function parseBackendDate(value: string | undefined): Date {
 
 function withWelcomeMessage(messages: Message[]): Message[] {
   return messages.length > 0 ? messages : [welcomeMessage];
+}
+
+/**
+ * 把会话产物回挂到对应的 assistant 消息上（§45）
+ *
+ * 产物存在 `document_artifact` 表，与消息表是两套记录，刷新页面后需要
+ * 重新关联。优先使用 AI 消息里落库的 `artifact_ids`（精确关联）；老数据
+ * 没有该字段时，按产物创建时间与 assistant 消息时间就近匹配 —— 产物在
+ * 任务执行中途生成、随后的 assistant 消息才是它的归属，不能把所有产物
+ * 都挂到最后一条 assistant 消息上（否则历史里的下载卡片全挤在最新一条下面）。
+ *
+ * 一条 assistant 消息都没有时（例如产物由后台任务生成）不强行造消息，
+ * 直接返回原列表 —— 宁可少显示，也不要出现「凭空多出一条空回答」。
+ */
+function attachArtifacts(messages: Message[], artifacts: FileArtifact[]): Message[] {
+  if (artifacts.length === 0) return messages;
+  const assistantIndexes: number[] = [];
+  const byMessage = new Map<number, FileArtifact[]>();
+  const idToIndex = new Map<string, number>();
+
+  messages.forEach((message, index) => {
+    if (message.role === 'assistant' && message.id !== welcomeMessage.id) {
+      assistantIndexes.push(index);
+      for (const id of message.artifactIds ?? []) {
+        if (!idToIndex.has(id)) idToIndex.set(id, index);
+      }
+    }
+  });
+  if (assistantIndexes.length === 0) return messages;
+
+  const add = (index: number, artifact: FileArtifact) => {
+    const list = byMessage.get(index) ?? [];
+    if (!list.some(file => file.id === artifact.id)) list.push(artifact);
+    byMessage.set(index, list);
+  };
+
+  for (const artifact of artifacts) {
+    const explicitIndex = idToIndex.get(artifact.id);
+    if (explicitIndex !== undefined) {
+      add(explicitIndex, artifact);
+      continue;
+    }
+    // 老数据兼容：产物创建时间（后端为 naive UTC ISO，需要按 UTC 解析）
+    const createdAt = parseArtifactTime(artifact.created_at);
+    if (createdAt === null) {
+      add(assistantIndexes[assistantIndexes.length - 1], artifact);
+      continue;
+    }
+    let target = assistantIndexes[assistantIndexes.length - 1];
+    let nearestDiff = Number.POSITIVE_INFINITY;
+    let afterDiff = Number.POSITIVE_INFINITY;
+    let afterTarget: number | null = null;
+    for (const index of assistantIndexes) {
+      const messageTime = messages[index].timestamp.getTime();
+      const diff = Math.abs(messageTime - createdAt);
+      if (diff < nearestDiff) {
+        nearestDiff = diff;
+        target = index;
+      }
+      // 产物在任务执行中生成，随后落库的 assistant 消息（时间 >= 产物时间）优先
+      if (messageTime + 1000 >= createdAt && messageTime - createdAt < afterDiff) {
+        afterDiff = messageTime - createdAt;
+        afterTarget = index;
+      }
+    }
+    add(afterTarget ?? target, artifact);
+  }
+
+  if (byMessage.size === 0) return messages;
+  return messages.map((message, index) => {
+    const incoming = byMessage.get(index);
+    if (!incoming || incoming.length === 0) return message;
+    const merged = [...(message.files ?? [])];
+    for (const file of incoming) {
+      if (!merged.some(existing => existing.id === file.id)) merged.push(file);
+    }
+    // 同一轮多个产物按创建时间升序展示
+    merged.sort((a, b) => (parseArtifactTime(a.created_at) ?? 0) - (parseArtifactTime(b.created_at) ?? 0));
+    return { ...message, files: merged };
+  });
+}
+
+/**
+ * 解析产物时间（后端 `document_artifact.created_at` 为 naive UTC ISO 字符串）。
+ * 带时区后缀/Z 的按原值解析；不带时区的补 `Z`，避免被当成本地时间偏移 8 小时。
+ */
+function parseArtifactTime(value: string | null | undefined): number | null {
+  if (!value) return null;
+  let text = value.trim();
+  if (!text) return null;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(text)) {
+    text = text.replace(' ', 'T') + 'Z';
+  } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(text)) {
+    text = text + 'Z';
+  }
+  const parsed = new Date(text).getTime();
+  return Number.isNaN(parsed) ? null : parsed;
 }
 
 function isRealMessage(message: Message): boolean {

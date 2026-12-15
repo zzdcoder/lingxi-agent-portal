@@ -14,6 +14,7 @@ import type {
   AnswerBranch,
   ApprovalDecision,
   Attachment,
+  FileArtifact,
   KnowledgeSource,
   RateLimitCode,
   RateLimitNotice,
@@ -101,6 +102,14 @@ export interface StreamCallbacks {
    * 因此这里直接替换而不做拼接。空列表不会触发。
    */
   onSources?: (sources: KnowledgeSource[], branch: AnswerBranch | '') => void;
+  /**
+   * 文件产物回调（§45）
+   *
+   * 后端在 agent 生成文件成功后推送 `{"event":"file","files":[...]}`。
+   * 帧里**只有 file_id 与元信息**，没有预签名 URL —— 下载地址在用户点击时
+   * 再向后端换取，避免「链接过期后点开 404」。
+   */
+  onFile?: (files: FileArtifact[]) => void;
   onStatus?: (status: string, payload: Record<string, unknown>) => void;
   onDone?: () => void;
   onError?: (error: Error) => void;
@@ -316,6 +325,32 @@ export function streamChat(
                   ok: typeof parsed.ok === 'boolean' ? parsed.ok : undefined,
                   branch: branch as AnswerBranch | '',
                 });
+              }
+              break;
+            }
+            case 'file': {
+              // §45：agent 生成的可下载产物（整体列表，每次生成推一次）。
+              // 帧内没有下载 URL，只有 file_id —— 链接在点击时向后端换取。
+              const rawFiles = Array.isArray(parsed.files) ? parsed.files : [];
+              const files: FileArtifact[] = rawFiles
+                .filter((item: unknown): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+                .filter((item: Record<string, unknown>) => typeof item.id === 'string' && item.id)
+                .map((item: Record<string, unknown>) => ({
+                  id: String(item.id),
+                  kind: typeof item.kind === 'string' ? item.kind : 'file',
+                  name: typeof item.name === 'string' ? item.name : '导出文件',
+                  mime: typeof item.mime === 'string' ? item.mime : 'application/octet-stream',
+                  size: Number(item.size) || 0,
+                  title: typeof item.title === 'string' ? item.title : null,
+                  created_at: typeof item.created_at === 'string' ? item.created_at : null,
+                  expires_at: typeof item.expires_at === 'string' ? item.expires_at : null,
+                  download_url:
+                    typeof item.download_url === 'string'
+                      ? item.download_url
+                      : `/api/documents/artifacts/${String(item.id)}/download`,
+                }));
+              if (files.length > 0) {
+                callbacks.onFile?.(files);
               }
               break;
             }

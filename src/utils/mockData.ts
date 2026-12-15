@@ -9,20 +9,26 @@ export const models: ModelInfo[] = [
     icon: 'sparkles',
   },
   {
-    id: 'qwen4-35b-a3b',
-    name: 'qwen4-35b-a3b',
+    id: 'glm-5.4',
+    name: 'glm-5.4',
     description: '快速通用对话模型',
     icon: 'brain',
   },
   {
-    id: 'qwen-plus',
-    name: 'Qwen Plus',
+    id: 'kimi-k3.1-pro',
+    name: 'kimi-k3.1-pro',
     description: '更强的综合理解与生成',
     icon: 'sparkles',
   },
   {
-    id: 'deepseek-r1',
-    name: 'DeepSeek R1',
+    id: 'deepseek-v4.1-flash-1214',
+    name: 'deepseek-v4.1-flash-1214',
+    description: '推理过程可视化',
+    icon: 'code-2',
+  },
+  {
+    id: 'deepseek-v4.1-flash-1017',
+    name: 'deepseek-v4.1-flash-1017',
     description: '推理过程可视化',
     icon: 'code-2',
   }

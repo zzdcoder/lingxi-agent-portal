@@ -16,12 +16,18 @@ import {
 } from '../utils/image';
 
 const MAX_ATTACHMENTS = 10;
-const DEFAULT_FILE_HINT = `支持文本附件和 JPG/PNG/WebP 图片，单张图片不超过 ${formatFileSize(IMAGE_MAX_BYTES)}，单条消息最多 ${IMAGE_MAX_PER_MESSAGE} 张图片、${MAX_ATTACHMENTS} 个附件`;
-const TEXT_ATTACHMENT_ACCEPT = [
+const DEFAULT_FILE_HINT = `支持 PDF、Word(.docx)、Excel(.xlsx)、CSV、Markdown、SQL、TXT 等文档及 JPG/PNG/WebP 图片，单张图片不超过 ${formatFileSize(IMAGE_MAX_BYTES)}，单条消息最多 ${IMAGE_MAX_PER_MESSAGE} 张图片、${MAX_ATTACHMENTS} 个附件`;
+const DOCUMENT_ATTACHMENT_ACCEPT = [
+  '.pdf',
+  '.docx',
+  '.xlsx',
+  '.csv',
   '.txt',
   '.md',
+  '.markdown',
+  '.sql',
   '.json',
-  '.csv',
+  '.ipynb',
   '.java',
   '.js',
   '.ts',
@@ -35,13 +41,20 @@ const TEXT_ATTACHMENT_ACCEPT = [
   '.yaml',
   '.log',
   '.properties',
-  '.sql',
 ].join(',');
-const TEXT_ATTACHMENT_EXTENSIONS = new Set([
-  'txt',
-  'md',
-  'json',
+const DOCUMENT_ATTACHMENT_EXTENSIONS = new Set([
+  'pdf',
+  'docx',
+  'xlsx',
   'csv',
+  'tsv',
+  'txt',
+  'text',
+  'md',
+  'markdown',
+  'sql',
+  'json',
+  'ipynb',
   'java',
   'js',
   'ts',
@@ -55,8 +68,9 @@ const TEXT_ATTACHMENT_EXTENSIONS = new Set([
   'yaml',
   'log',
   'properties',
-  'sql',
 ]);
+// 旧版二进制 Office 格式后端解析层明确拒绝，提前在客户端拦截并给出转换提示
+const LEGACY_ATTACHMENT_EXTENSIONS = new Set(['doc', 'xls', 'ppt', 'dot', 'xlt']);
 
 interface ChatInputProps {
   onSend: (message: string, files: File[]) => Promise<void>;
@@ -72,8 +86,7 @@ export function ChatInput({ onSend, onStop, isLoading }: ChatInputProps) {
   const [isDragging, setIsDragging] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const hasImages = selectedFiles.some(isImageFile);
-  const canSend = Boolean(input.trim() || hasImages);
+  const canSend = Boolean(input.trim() || selectedFiles.length > 0);
   const isBusy = isLoading || isSubmitting;
 
   const handleSubmit = async () => {
@@ -103,7 +116,7 @@ export function ChatInput({ onSend, onStop, isLoading }: ChatInputProps) {
     }
 
     setIsSubmitting(true);
-    setFileHint(imageFiles.length > 0 ? '正在压缩并上传图片…' : DEFAULT_FILE_HINT);
+    setFileHint(imageFiles.length > 0 ? '正在压缩并上传图片…' : '正在上传附件…');
     try {
       await onSend(input.trim(), supportedFiles);
       setInput('');
@@ -134,6 +147,7 @@ export function ChatInput({ onSend, onStop, isLoading }: ChatInputProps) {
     let imageCount = selectedFiles.filter(isImageFile).length;
     const flags = {
       hasUnsupportedFiles: false,
+      hasLegacyFiles: false,
       hasOversizedImages: false,
       hitImageLimit: false,
       hitAttachmentLimit: false,
@@ -141,7 +155,11 @@ export function ChatInput({ onSend, onStop, isLoading }: ChatInputProps) {
 
     for (const file of files) {
       const isImage = isImageFile(file);
-      if (!isImage && !isSupportedTextAttachment(file)) {
+      if (!isImage && isLegacyAttachment(file)) {
+        flags.hasLegacyFiles = true;
+        continue;
+      }
+      if (!isImage && !isSupportedDocumentAttachment(file)) {
         flags.hasUnsupportedFiles = true;
         continue;
       }
@@ -234,7 +252,7 @@ export function ChatInput({ onSend, onStop, isLoading }: ChatInputProps) {
         <input
           ref={fileInputRef}
           type="file"
-          accept={`${TEXT_ATTACHMENT_ACCEPT},${IMAGE_ATTACHMENT_ACCEPT}`}
+          accept={`${DOCUMENT_ATTACHMENT_ACCEPT},${IMAGE_ATTACHMENT_ACCEPT}`}
           multiple
           className="hidden"
           onChange={handleFileSelect}
@@ -258,7 +276,7 @@ export function ChatInput({ onSend, onStop, isLoading }: ChatInputProps) {
               whileHover={{ scale: 1.05 }}
               whileTap={{ scale: 0.95 }}
               className="p-1.5 rounded-lg text-surface-500 hover:text-surface-300 hover:bg-surface-700/30 transition-colors"
-              title="添加文本或图片附件"
+              title="添加文档或图片附件"
               onClick={handleOpenFilePicker}
               disabled={isBusy}
             >
@@ -328,7 +346,7 @@ export function ChatInput({ onSend, onStop, isLoading }: ChatInputProps) {
               onChange={(e) => setInput(e.target.value)}
               onKeyDown={handleKeyDown}
               onPaste={handlePaste}
-              placeholder="输入消息或添加图片，按 Enter 发送，Shift + Enter 换行..."
+              placeholder="输入消息或添加文档/图片，按 Enter 发送，Shift + Enter 换行..."
               rows={1}
               disabled={isBusy}
               className="flex-1 bg-transparent border-0 outline-none resize-none text-surface-100 placeholder:text-surface-600 text-[15px] leading-relaxed py-2.5 px-2 max-h-[200px] disabled:opacity-60"
@@ -372,17 +390,23 @@ function formatFileSize(size: number): string {
   return `${(size / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-function isSupportedTextAttachment(file: File): boolean {
+function isSupportedDocumentAttachment(file: File): boolean {
   const extension = file.name.split('.').pop()?.toLowerCase();
-  return Boolean(extension && TEXT_ATTACHMENT_EXTENSIONS.has(extension));
+  return Boolean(extension && DOCUMENT_ATTACHMENT_EXTENSIONS.has(extension));
+}
+
+function isLegacyAttachment(file: File): boolean {
+  const extension = file.name.split('.').pop()?.toLowerCase();
+  return Boolean(extension && LEGACY_ATTACHMENT_EXTENSIONS.has(extension));
 }
 
 function isSupportedAttachment(file: File): boolean {
-  return isImageFile(file) || isSupportedTextAttachment(file);
+  return isImageFile(file) || isSupportedDocumentAttachment(file);
 }
 
 interface FileHintFlags {
   hasUnsupportedFiles: boolean;
+  hasLegacyFiles: boolean;
   hasOversizedImages: boolean;
   hitImageLimit: boolean;
   hitAttachmentLimit: boolean;
@@ -390,6 +414,7 @@ interface FileHintFlags {
 
 function buildFileHint(flags: FileHintFlags): string {
   const hints: string[] = [];
+  if (flags.hasLegacyFiles) hints.push('暂不支持旧版 .doc/.xls/.ppt，请另存为 .docx/.xlsx 后上传');
   if (flags.hasUnsupportedFiles) hints.push('不支持的文件已忽略');
   if (flags.hasOversizedImages) hints.push(`单张图片不能超过 ${formatFileSize(IMAGE_MAX_BYTES)}`);
   if (flags.hitImageLimit) hints.push(`单条消息最多 ${IMAGE_MAX_PER_MESSAGE} 张图片`);

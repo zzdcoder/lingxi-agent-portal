@@ -13,6 +13,7 @@ import type { ApprovalDecisionResult } from './ApprovalCard';
 import { ClarificationCard } from './ClarificationCard';
 import { ToolProgressList } from './ToolProgressList';
 import { SourceList } from './SourceList';
+import { FileCardList } from './FileCard';
 import type { ApprovalDecision } from '../types';
 
 interface MessageBubbleProps {
@@ -379,6 +380,16 @@ export function MessageBubble({ message, index, onApprovalDecided, onToggleThink
         {/* 引用来源（§34 P3）：放在气泡**外**，与思考面板/工具进度的层级保持一致 */}
         {isAssistant && Boolean(message.sources?.length) && (
           <SourceList sources={message.sources!} />
+        )}
+
+        {/*
+          文件产物（§45）：同样放在气泡外。
+          不传 conversationId —— 产物在服务端写入时即带 user_id，下载按 owner 校验；
+          会话 ID 只是历史附件的兜底口径，这里用不上，没必要把 conversationId
+          从 App 逐层透传到气泡（多三层 prop 换一个用不到的参数）。
+        */}
+        {isAssistant && Boolean(message.files?.length) && (
+          <FileCardList artifacts={message.files!} />
         )}
 
         {/* 审批执行中提示（§20 F3.2）：决策已提交、后台恢复尚未回来 */}

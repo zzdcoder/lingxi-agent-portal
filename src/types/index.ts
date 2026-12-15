@@ -161,6 +161,29 @@ export interface RateLimitNotice {
   retryAfter: number;
 }
 
+/** Agent 生成的可下载产物（§45） */
+export interface FileArtifact {
+  id: string;
+  /** 产物格式：md / txt / csv / sql / json / xlsx / docx / pdf */
+  kind: string;
+  /** 文件名（含扩展名，后端已做安全过滤） */
+  name: string;
+  mime: string;
+  /** 字节数 */
+  size: number;
+  title?: string | null;
+  created_at?: string | null;
+  /** 过期时间；为空表示不自动清理 */
+  expires_at?: string | null;
+  /**
+   * 下载路径（后端相对地址，如 /api/documents/artifacts/xxx/download）
+   *
+   * 注意：**不能直接当 `<a href>` 用** —— 该接口要求 Bearer 鉴权，
+   * 直接跳转不会带请求头，必然 401。必须走 `downloadArtifact()` 拉 blob。
+   */
+  download_url: string;
+}
+
 export interface Message {
   id: string;
   role: 'user' | 'assistant' | 'system';
@@ -204,6 +227,20 @@ export interface Message {
    * 两条路径都必须挂同一条 assistant 消息，否则会出现「一半有引用一半没有」。
    */
   sources?: KnowledgeSource[];
+  /**
+   * Agent 生成的文件产物（§45）
+   *
+   * 实时路径由 SSE `file` 事件推送；刷新页面后由
+   * `GET /api/documents/artifacts?conversation_id=` 重建，挂在本会话最后一条
+   * assistant 消息上（否则用户翻历史时找不到下载入口）。
+   */
+  files?: FileArtifact[];
+  /**
+   * 本条消息对应生成的文件产物 ID（后端落库在 AIMessage.additional_kwargs）。
+   * 历史回放时按此把产物精确回挂到对应 assistant 消息；老数据没有该字段时
+   * 由 attachArtifacts 按产物创建时间与消息时间就近匹配。
+   */
+  artifactIds?: string[];
   /** 审批卡片数据（存在时渲染为审批卡片） */
   approval?: ApprovalData;
   /** 是否已提交审批决策（等待后端确认，按钮禁用） */
